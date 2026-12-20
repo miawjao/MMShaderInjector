@@ -8,6 +8,7 @@
 //  3) Corrigido: se o .cso nao existia, a funcao nao retornava nada (crash). Agora cai no shader original.
 //  4) Corrigido: chaves ausentes no config.toml (filename, uniform_buffer_size...) nao derrubam mais o jogo.
 //  5) "uniforms" agora e opcional no config.toml.
+//  6) Debug: tecla F10 grava usage.txt com os shaders realmente usados na tela desde o ultimo F10.
 #include "pch.h"
 #include <d3d11.h>
 #include <d3d11shader.h>
@@ -23,6 +24,8 @@
 #include <vector>
 #include <string>
 #include <sys/stat.h>
+#include <mutex>
+#include <algorithm>
 
 char dllBasePath[256];
 
@@ -31,6 +34,25 @@ toml::table config;
 
 std::map<ID3D11PixelShader*, std::string> shaderMap;
 std::map<ID3D11PixelShader*, ID3D11Buffer*> shaderUniformBufferMap;
+std::mutex shaderMutex;   // o jogo cria shaders em outra thread enquanto desenha
+
+#ifdef _DEBUG
+// Uso real dos shaders (tecla F10 grava usage.txt)
+struct ShaderUsage { std::string key; unsigned bytes; unsigned long long count; };
+std::map<ID3D11PixelShader*, ShaderUsage> shaderUsageMap;
+static void DumpUsage() {
+    std::vector<ShaderUsage> list;
+    for (auto& kv : shaderUsageMap) if (kv.second.count > 0) list.push_back(kv.second);
+    std::sort(list.begin(), list.end(), [](const ShaderUsage& a, const ShaderUsage& b) { return a.count > b.count; });
+    FILE* f = fopen("./usage.txt", "w");
+    if (!f) return;
+    fprintf(f, "Shaders usados desde o ultimo F10 (hash, bytes, vezes que foi ativado)\n");
+    for (auto& u : list) fprintf(f, "%s bytes=%u usos=%llu\n", u.key.c_str(), u.bytes, u.count);
+    fclose(f);
+    for (auto& kv : shaderUsageMap) kv.second.count = 0;
+    if (logfile) { fprintf(logfile, "F10: usage.txt gravado (%d shaders)\n", (int)list.size()); fflush(logfile); }
+}
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // Log de perfil (somente Debug)
@@ -174,9 +196,13 @@ VTABLE_HOOK(HRESULT, STDMETHODCALLTYPE, ID3D11Device, CreatePixelShader, const v
         if (!fileName.empty() && LoadCso(fileName, cso)) {
             HRESULT res = originalID3D11DeviceCreatePixelShader(This, cso.data(), cso.size(), pClassLinkage, ppPixelShader);
             if (SUCCEEDED(res) && ppPixelShader && *ppPixelShader) {
-                shaderMap[*ppPixelShader] = hashStrBuf;
                 ID3D11Buffer* cb = BuildUniformBuffer(This, *shader);
+                std::lock_guard<std::mutex> lock(shaderMutex);
+                shaderMap[*ppPixelShader] = hashStrBuf;
                 if (cb) shaderUniformBufferMap[*ppPixelShader] = cb;
+#ifdef _DEBUG
+                shaderUsageMap[*ppPixelShader] = ShaderUsage{ std::string(hashStrBuf) + " (SUBSTITUIDO)", (unsigned)cso.size(), 0 };
+#endif
 #ifdef _DEBUG
                 fprintf(logfile, "SUBSTITUIDO %s -> %s\n", hashStrBuf, fileName.c_str());
                 fflush(logfile);
@@ -189,7 +215,14 @@ VTABLE_HOOK(HRESULT, STDMETHODCALLTYPE, ID3D11Device, CreatePixelShader, const v
 #endif
         }
     }
-    return originalID3D11DeviceCreatePixelShader(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppPixelShader);
+    HRESULT origRes = originalID3D11DeviceCreatePixelShader(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppPixelShader);
+#ifdef _DEBUG
+    if (SUCCEEDED(origRes) && ppPixelShader && *ppPixelShader) {
+        std::lock_guard<std::mutex> lock(shaderMutex);
+        shaderUsageMap[*ppPixelShader] = ShaderUsage{ std::string(hashStrBuf), (unsigned)BytecodeLength, 0 };
+    }
+#endif
+    return origRes;
 }
 
 VTABLE_HOOK(HRESULT, STDMETHODCALLTYPE, ID3D11Device, CreateVertexShader, const void* pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage* pClassLinkage, ID3D11VertexShader** ppVertexShader) {
@@ -209,11 +242,27 @@ VTABLE_HOOK(HRESULT, STDMETHODCALLTYPE, ID3D11Device, CreateVertexShader, const 
 VTABLE_HOOK(void, STDMETHODCALLTYPE, ID3D11DeviceContext, PSSetShader, ID3D11PixelShader* pPixelShader, ID3D11ClassInstance* const* ppClassInstances, UINT NumClassInstances) {
     originalID3D11DeviceContextPSSetShader(This, pPixelShader, ppClassInstances, NumClassInstances);
     if (pPixelShader) {
-        auto it = shaderUniformBufferMap.find(pPixelShader);
-        if (it != shaderUniformBufferMap.end() && it->second) {
-            This->PSSetConstantBuffers(8, 1, &it->second);
+        ID3D11Buffer* cb = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(shaderMutex);
+            auto it = shaderUniformBufferMap.find(pPixelShader);
+            if (it != shaderUniformBufferMap.end()) cb = it->second;
+#ifdef _DEBUG
+            auto us = shaderUsageMap.find(pPixelShader);
+            if (us != shaderUsageMap.end()) us->second.count++;
+#endif
         }
+        if (cb) This->PSSetConstantBuffers(8, 1, &cb);
     }
+#ifdef _DEBUG
+    static bool f10WasDown = false;
+    bool f10Down = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+    if (f10Down && !f10WasDown) {
+        std::lock_guard<std::mutex> lock(shaderMutex);
+        DumpUsage();
+    }
+    f10WasDown = f10Down;
+#endif
 }
 
 extern "C" void __declspec(dllexport) Init() {
