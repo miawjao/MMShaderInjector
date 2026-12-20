@@ -1,4 +1,4 @@
-name: Build MMShaderInjector
+name: Build MMShaderInjector (Debug)
 
 on:
   workflow_dispatch:
@@ -10,21 +10,23 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout do código
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
+    - name: Checkout do código
+      uses: actions/checkout@v4
+      with:
+        submodules: recursive
 
-      - name: Configurar MSBuild
-        uses: microsoft/setup-msbuild@v3
+    - name: Configurar MSBuild
+      uses: microsoft/setup-msbuild@v3
 
-      - name: Compilar Solution
-        run: msbuild MMShaderInjector.sln /p:Configuration=Release /p:Platform=x64
+    - name: Compilar Solution
+      run: msbuild MMShaderInjector.sln /p:Configuration=Debug /p:Platform=x64
 
-      - name: Disponibilizar DLL para download
-        uses: actions/upload-artifact@v4
-        with:
-          name: MMShaderInjector-Release
-          path: |
-            **/Release/*.dll
-            **/x64/Release/*.dll
+    - name: Disponibilizar DLL e símbolos para download
+      uses: actions/upload-artifact@v4
+      with:
+        name: MMShaderInjector-Debug
+        path: |
+          **/Debug/*.dll
+          **/x64/Debug/*.dll
+          **/Debug/*.pdb
+          **/x64/Debug/*.pdb
