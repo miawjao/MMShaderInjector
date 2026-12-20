@@ -1,4 +1,4 @@
-name: Build MMShaderInjector (Debug Standalone)
+name: Build MMShaderInjector (Debug Static)
 
 on:
   workflow_dispatch:
@@ -18,15 +18,27 @@ jobs:
     - name: Configurar MSBuild
       uses: microsoft/setup-msbuild@v3
 
-    - name: Forçar Runtime Estático (MultiThreadedDebug)
+    - name: Forçar Runtime Estático via Directory.Build.props
       shell: pwsh
       run: |
-        Get-ChildItem -Filter *.vcxproj -Recurse | ForEach-Object {
-          (Get-Content $_.FullName) -replace 'MultiThreadedDebugDLL', 'MultiThreadedDebug' | Set-Content $_.FullName
-        }
+        @"
+        <Project>
+          <ItemDefinitionGroup>
+            <ClCompile>
+              <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+            </ClCompile>
+          </ItemDefinitionGroup>
+        </Project>
+        "@ | Out-File -FilePath Directory.Build.props -Encoding utf8
 
     - name: Compilar Solution
       run: msbuild MMShaderInjector.sln /p:Configuration=Debug /p:Platform=x64
+
+    - name: Verificar DLLs externas exigidas
+      shell: pwsh
+      run: |
+        $dll = Get-ChildItem -Filter "MMShaderInjector.dll" -Recurse | Select-Object -First 1
+        dumpbin /dependents $dll.FullName
 
     - name: Disponibilizar DLL para download
       uses: actions/upload-artifact@v4
@@ -35,4 +47,3 @@ jobs:
         path: |
           **/Debug/*.dll
           **/x64/Debug/*.dll
-
