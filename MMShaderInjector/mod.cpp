@@ -1,12 +1,25 @@
-// Main mod related code goes here
+// MMShaderInjector - mod.cpp (versao corrigida + log de perfil dos shaders)
+//
+// Mudancas em relacao ao original:
+//  1) Em Debug, o log passa a escrever uma linha "INFO fragment_HASH ..." por shader, com o tamanho,
+//     o numero de instrucoes e os slots usados (b = cbuffer, s = sampler, t = textura) com seus nomes.
+//     Isso permite achar qual hash e o toon de personagem.
+//  2) Corrigido: o buffer de uniforms era guardado com o ponteiro do shader ANTES dele ser criado.
+//  3) Corrigido: se o .cso nao existia, a funcao nao retornava nada (crash). Agora cai no shader original.
+//  4) Corrigido: chaves ausentes no config.toml (filename, uniform_buffer_size...) nao derrubam mais o jogo.
+//  5) "uniforms" agora e opcional no config.toml.
 #include "pch.h"
 #include <d3d11.h>
+#include <d3d11shader.h>
 #include <d3dcompiler.h>
 #include "detours.h"
 #include "Helpers.h"
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include "toml.hpp"
 #include <map>
+#include <set>
 #include <vector>
 #include <string>
 #include <sys/stat.h>
@@ -18,277 +31,189 @@ toml::table config;
 
 std::map<ID3D11PixelShader*, std::string> shaderMap;
 std::map<ID3D11PixelShader*, ID3D11Buffer*> shaderUniformBufferMap;
-std::map<ID3D11PixelShader*, D3D11_SUBRESOURCE_DATA> shaderUniformSubresDataMap;
-std::map<ID3D11PixelShader*, uint8_t*> shaderUniformBufferDataMap;
 
-VTABLE_HOOK(HRESULT, STDMETHODCALLTYPE, ID3D11Device, CreatePixelShader, const void* pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage* pClassLinkage, ID3D11PixelShader** ppPixelShader) {
-    int* pShaderHashi = (int*)((char*)pShaderBytecode + 4);
-    unsigned char* pShaderHash = ((unsigned char*)pShaderBytecode + 4);
+// ---------------------------------------------------------------------------------------------
+// Log de perfil (somente Debug)
+// ---------------------------------------------------------------------------------------------
+typedef HRESULT(WINAPI* D3DReflectFn)(LPCVOID, SIZE_T, REFIID, void**);
+
+static void LogShaderInfo(const char* key, const void* code, SIZE_T len, bool isPixel) {
 #ifdef _DEBUG
-    fprintf(logfile, "Attempting to get filename of replacement shader %d %d %d %d\n", pShaderHashi[0], pShaderHashi[1], pShaderHashi[2], pShaderHashi[3]);
-    fflush(logfile);
-#endif
-    char hashStrBuf[64] = {'\0'};
+    static std::set<std::string> seen;
+    if (!logfile) return;
+    if (!seen.insert(key).second) return;
 
-    sprintf(hashStrBuf, "fragment_%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X", pShaderHash[0], pShaderHash[1], pShaderHash[2], pShaderHash[3],
-        pShaderHash[4], pShaderHash[5], pShaderHash[6], pShaderHash[7],
-        pShaderHash[8], pShaderHash[9], pShaderHash[10], pShaderHash[11],
-        pShaderHash[12], pShaderHash[13], pShaderHash[14], pShaderHash[15]);
-#ifdef _DEBUG
-    fprintf(logfile, "Loading from var %s\n", hashStrBuf);
-    fflush(logfile);
-#endif
-    std::string replacementFileName;
+    static HMODULE compilerModule = LoadLibraryA("d3dcompiler_47.dll");
+    static D3DReflectFn reflectFn = compilerModule ? (D3DReflectFn)GetProcAddress(compilerModule, "D3DReflect") : nullptr;
 
-    if (auto shader = config[hashStrBuf].as_table()) {
-#ifdef _DEBUG
-        fprintf(logfile, "shader table opened\n");
-        fflush(logfile);
-#endif
-        replacementFileName = shader->at("filename").value_or("");
-        if (replacementFileName != "") {
-#ifdef _DEBUG
-            fprintf(logfile, "Creating uniform buffer data\n");
-            fflush(logfile);
-
-#endif
-            int uniformBufferSize = shader->at("uniform_buffer_size").value_or(0);
-
-            if (auto uniforms = shader->at("uniforms").as_array()) {
-
-                // now create the DESC
-                D3D11_BUFFER_DESC desc;
-                desc.ByteWidth = uniformBufferSize;
-                desc.Usage = D3D11_USAGE_DYNAMIC;
-                desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-                desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-
-                D3D11_SUBRESOURCE_DATA subresData;
-
-                uint8_t* uniformBuffer = (uint8_t*)malloc(uniformBufferSize);
-                for (const auto& uniform_node : *uniforms) {
-                    if (const auto* uniform = uniform_node.as_table()) {
-                        int size = uniform->at("size").value_or(0);
-                        std::string dataType = uniform->at("data_type").value_or("float");
-                        int offset = uniform->at("offset").value_or(0);
-
-                        if (auto values = uniform->at("values").as_array()) {
-                            for (int i = 0; i < 4; i++) {
-                                if (i < size) {
-                                    if (dataType == "int") {
-                                        int v;
-                                        if ((*values)[i].is_floating_point()) {
-                                            v = static_cast<int>((*values)[i].value<double>().value_or(0.0));
-                                        }
-                                        else if ((*values)[i].is_integer()) {
-                                            v = static_cast<int>((*values)[i].value<int64_t>().value_or(0));
-                                        }
-                                        memcpy(uniformBuffer + (offset * 16) + (i * 4), &v, 4);
-                                    }
-                                    else if (dataType == "uint") {
-                                        unsigned int v;
-                                        if ((*values)[i].is_floating_point()) {
-                                            v = static_cast<unsigned int>(static_cast<int>((*values)[i].value<double>().value_or(0.0)));
-                                        }
-                                        else if ((*values)[i].is_integer()) {
-                                            v = static_cast<unsigned int>((*values)[i].value<uint64_t>().value_or(0));
-                                        }
-                                        memcpy(uniformBuffer + (offset * 16) + (i * 4), &v, 4);
-                                    }
-                                    else if (dataType == "float") {
-                                        float v;
-                                        if ((*values)[i].is_floating_point()) {
-                                            v = static_cast<float>((*values)[i].value<double>().value_or(0.0));
-                                        }
-                                        else if ((*values)[i].is_integer()) {
-                                            v = static_cast<float>((*values)[i].value<uint64_t>().value_or(0));
-                                        }
-#ifdef _DEBUG
-                                        fprintf(logfile, "Writing float %3.6f to constant buffer\n", v);
-                                        fflush(logfile);
-#endif
-                                        memcpy(uniformBuffer + (offset * 16) + (i * 4), &v, 4);
-                                    }
-                                }
-                                else {
-                                    int v = 0;
-                                    memcpy(uniformBuffer + (offset * 16) + (i * 4), &v, 4);
-                                }
-                            }
-                        }
-                        else {
-                            for (int i = 0; i < 4; i++) {
-                                int v = 0;
-                                memcpy(uniformBuffer + (offset * 16) + (i * 4), &v, 4);
-                            }
-                        }
-#ifdef _DEBUG
-                        fprintf(logfile, "Uniform data written to buffer\n");
-                        fflush(logfile);
-
-#endif
+    fprintf(logfile, "INFO %s bytes=%u", key, (unsigned)len);
+    if (reflectFn) {
+        ID3D11ShaderReflection* refl = nullptr;
+        if (SUCCEEDED(reflectFn(code, len, __uuidof(ID3D11ShaderReflection), (void**)&refl)) && refl) {
+            D3D11_SHADER_DESC sd;
+            if (SUCCEEDED(refl->GetDesc(&sd))) {
+                fprintf(logfile, " instr=%u res=[", sd.InstructionCount);
+                for (UINT i = 0; i < sd.BoundResources; i++) {
+                    D3D11_SHADER_INPUT_BIND_DESC bd;
+                    if (SUCCEEDED(refl->GetResourceBindingDesc(i, &bd))) {
+                        const char* kind = (bd.Type == D3D_SIT_CBUFFER) ? "b" : (bd.Type == D3D_SIT_SAMPLER) ? "s" : "t";
+                        fprintf(logfile, "%s%u:%s ", kind, bd.BindPoint, bd.Name ? bd.Name : "?");
                     }
                 }
+                fprintf(logfile, "]");
+            }
+            refl->Release();
+        }
+        else {
+            fprintf(logfile, " noreflect");
+        }
+    }
+    fprintf(logfile, "%s\n", isPixel ? " type=pixel" : " type=vertex");
+    fflush(logfile);
+#endif
+}
 
-                subresData.pSysMem = uniformBuffer;
+// ---------------------------------------------------------------------------------------------
+// Utilitarios
+// ---------------------------------------------------------------------------------------------
+static void MakeHashKey(char* out, const char* prefix, const void* bytecode) {
+    const unsigned char* h = (const unsigned char*)bytecode + 4;
+    sprintf(out, "%s_%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X", prefix,
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
+}
 
-                shaderUniformBufferDataMap.emplace(*ppPixelShader, uniformBuffer);  // should ensure that this doesn't get destroyed. should also maintain the data.
-                shaderUniformSubresDataMap.emplace(*ppPixelShader, subresData);
+// Le um .cso de <pasta>/Shader/cso/<nome>. Devolve true e preenche 'data' se der certo.
+static bool LoadCso(const std::string& fileName, std::vector<char>& data) {
+    char pathBuf[512] = { '\0' };
+    sprintf(pathBuf, "%s/Shader/cso/%s", dllBasePath, fileName.c_str());
+    struct stat csoStat;
+    if (stat(pathBuf, &csoStat) != 0 || csoStat.st_size <= 0) {
+#ifdef _DEBUG
+        fprintf(logfile, "ERRO: nao achei o arquivo %s\n", pathBuf);
+        fflush(logfile);
+#endif
+        return false;
+    }
+    FILE* f = fopen(pathBuf, "rb");
+    if (!f) return false;
+    data.resize((size_t)csoStat.st_size);
+    size_t n = fread(data.data(), 1, data.size(), f);
+    fclose(f);
+    if (n != data.size()) return false;
+#ifdef _DEBUG
+    fprintf(logfile, "Carregado %s (%d bytes)\n", pathBuf, (int)csoStat.st_size);
+    fflush(logfile);
+#endif
+    return true;
+}
 
-                ID3D11Buffer* pBuffer;
+static bool NodeToDouble(const toml::node& n, double& out) {
+    if (auto f = n.value<double>()) { out = *f; return true; }
+    if (auto i = n.value<int64_t>()) { out = (double)*i; return true; }
+    return false;
+}
 
-                This->CreateBuffer(&desc, &subresData, &pBuffer);
+// Monta o buffer de constantes (slot b8) a partir da tabela do config.toml.
+static ID3D11Buffer* BuildUniformBuffer(ID3D11Device* device, const toml::table& shader) {
+    int requested = shader["uniform_buffer_size"].value_or(0);
+    if (requested <= 0) return nullptr;
+    const toml::array* uniforms = shader["uniforms"].as_array();
 
-                shaderUniformBufferMap.emplace(*ppPixelShader, pBuffer);
+    UINT size = ((UINT)requested + 15u) & ~15u;   // CreateBuffer exige multiplo de 16
+    std::vector<uint8_t> buffer(size, 0);
+
+    if (uniforms) {
+        for (const auto& node : *uniforms) {
+            const toml::table* u = node.as_table();
+            if (!u) continue;
+            int count = (*u)["size"].value_or(4);
+            int offset = (*u)["offset"].value_or(0);
+            std::string dataType = (*u)["data_type"].value_or(std::string("float"));
+            const toml::array* values = (*u)["values"].as_array();
+            if (!values) continue;
+            for (int i = 0; i < 4 && i < count; i++) {
+                size_t pos = (size_t)offset * 16 + (size_t)i * 4;
+                if (pos + 4 > buffer.size() || (size_t)i >= values->size()) break;
+                double d = 0.0;
+                NodeToDouble(*values->get(i), d);
+                if (dataType == "int") { int v = (int)d; memcpy(&buffer[pos], &v, 4); }
+                else if (dataType == "uint") { unsigned int v = (unsigned int)(int)d; memcpy(&buffer[pos], &v, 4); }
+                else { float v = (float)d; memcpy(&buffer[pos], &v, 4); }
             }
         }
     }
 
-    if (replacementFileName.empty()) {
+    D3D11_BUFFER_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.ByteWidth = size;
+    desc.Usage = D3D11_USAGE_DYNAMIC;
+    desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+    D3D11_SUBRESOURCE_DATA init;
+    memset(&init, 0, sizeof(init));
+    init.pSysMem = buffer.data();
+
+    ID3D11Buffer* result = nullptr;
+    if (FAILED(device->CreateBuffer(&desc, &init, &result))) return nullptr;
+    return result;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hooks
+// ---------------------------------------------------------------------------------------------
+VTABLE_HOOK(HRESULT, STDMETHODCALLTYPE, ID3D11Device, CreatePixelShader, const void* pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage* pClassLinkage, ID3D11PixelShader** ppPixelShader) {
+    char hashStrBuf[64] = { '\0' };
+    MakeHashKey(hashStrBuf, "fragment", pShaderBytecode);
+    LogShaderInfo(hashStrBuf, pShaderBytecode, BytecodeLength, true);
+
+    const toml::table* shader = config[hashStrBuf].as_table();
+    if (shader) {
+        std::string fileName = (*shader)["filename"].value_or(std::string(""));
+        std::vector<char> cso;
+        if (!fileName.empty() && LoadCso(fileName, cso)) {
+            HRESULT res = originalID3D11DeviceCreatePixelShader(This, cso.data(), cso.size(), pClassLinkage, ppPixelShader);
+            if (SUCCEEDED(res) && ppPixelShader && *ppPixelShader) {
+                shaderMap[*ppPixelShader] = hashStrBuf;
+                ID3D11Buffer* cb = BuildUniformBuffer(This, *shader);
+                if (cb) shaderUniformBufferMap[*ppPixelShader] = cb;
 #ifdef _DEBUG
-        fprintf(logfile, "No shader found, loading original.\n");
-        fflush(logfile);
-#endif
-        return originalID3D11DeviceCreatePixelShader(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppPixelShader);
-
-    }
-    else {
-
-
-        char pathBuf[512] = { '\0' };
-        sprintf(pathBuf, "%s/Shader/cso/%s", dllBasePath, replacementFileName.c_str());
-#ifdef _DEBUG
-        fprintf(logfile, "Attempting to load shader from %s.\n", pathBuf);
-        fflush(logfile);
-#endif
-        struct stat csoStat;
-        int sres = stat(pathBuf, &csoStat);
-#ifdef _DEBUG
-        fprintf(logfile, "File reports size %d\n", csoStat.st_size);
-        fflush(logfile);
-#endif
-        if (sres != ENOENT) {
-#ifdef _DEBUG
-            fprintf(logfile, "Loading shader @ %s\n", pathBuf);
-            fflush(logfile);
-#endif
-            FILE* csoFile = fopen(pathBuf, "rb");
-            char* csoBuf = (char*)malloc(csoStat.st_size);
-            fread(csoBuf, 1, csoStat.st_size, csoFile);
-            fclose(csoFile);
-
-            int* pNewShaderHash = (int*)(csoBuf + 4);
-#ifdef _DEBUG
-            fprintf(logfile, "Loaded shader has hash of %d %d %d %d\n", pNewShaderHash[0], pNewShaderHash[1], pNewShaderHash[2], pNewShaderHash[3]);
-            fflush(logfile);
-#endif
-
-            HRESULT res = originalID3D11DeviceCreatePixelShader(This, csoBuf, csoStat.st_size, pClassLinkage, ppPixelShader);
-
-            shaderMap.emplace(*ppPixelShader, hashStrBuf);
-
-#ifdef _DEBUG
-            if (FAILED(res)) {
-                fprintf(logfile, "Failed to create Pixel Shader for CSO with hash %d %d %d %d, HRESULT : %x\n", pNewShaderHash[0], pNewShaderHash[1], pNewShaderHash[2], pNewShaderHash[3], res);
+                fprintf(logfile, "SUBSTITUIDO %s -> %s\n", hashStrBuf, fileName.c_str());
                 fflush(logfile);
-            }
 #endif
-
-            free(csoBuf);
-
-            return res;
+                return res;
+            }
+#ifdef _DEBUG
+            fprintf(logfile, "ERRO: o jogo recusou o .cso de %s (HRESULT %x). Usando o shader original.\n", hashStrBuf, (unsigned)res);
+            fflush(logfile);
+#endif
         }
     }
+    return originalID3D11DeviceCreatePixelShader(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppPixelShader);
 }
 
 VTABLE_HOOK(HRESULT, STDMETHODCALLTYPE, ID3D11Device, CreateVertexShader, const void* pShaderBytecode, SIZE_T BytecodeLength, ID3D11ClassLinkage* pClassLinkage, ID3D11VertexShader** ppVertexShader) {
-    int* pShaderHashi = (int*)((char*)pShaderBytecode + 4);
-    unsigned char* pShaderHash = ((unsigned char*)pShaderBytecode + 4);
-#ifdef _DEBUG
-    fprintf(logfile, "Attempting to get filename of replacement shader %d %d %d %d\n", pShaderHashi[0], pShaderHashi[1], pShaderHashi[2], pShaderHashi[3]);
-    fflush(logfile);
-#endif
     char hashStrBuf[64] = { '\0' };
+    MakeHashKey(hashStrBuf, "vertex", pShaderBytecode);
+    LogShaderInfo(hashStrBuf, pShaderBytecode, BytecodeLength, false);
 
-    sprintf(hashStrBuf, "vertex_%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X%02X", pShaderHash[0], pShaderHash[1], pShaderHash[2], pShaderHash[3],
-        pShaderHash[4], pShaderHash[5], pShaderHash[6], pShaderHash[7],
-        pShaderHash[8], pShaderHash[9], pShaderHash[10], pShaderHash[11],
-        pShaderHash[12], pShaderHash[13], pShaderHash[14], pShaderHash[15]);
-#ifdef _DEBUG
-    fprintf(logfile, "Loading from var %s\n", hashStrBuf);
-    fflush(logfile);
-#endif
-    std::string replacementFileName = config[hashStrBuf].value_or("");
-
-    if (replacementFileName.empty()) {
-#ifdef _DEBUG
-        fprintf(logfile, "No shader found, loading original.\n");
-        fflush(logfile);
-#endif
-        return originalID3D11DeviceCreateVertexShader(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppVertexShader);
-
+    std::string fileName = config[hashStrBuf].value_or(std::string(""));
+    std::vector<char> cso;
+    if (!fileName.empty() && LoadCso(fileName, cso)) {
+        HRESULT res = originalID3D11DeviceCreateVertexShader(This, cso.data(), cso.size(), pClassLinkage, ppVertexShader);
+        if (SUCCEEDED(res)) return res;
     }
-    else {
-
-
-        char pathBuf[512] = { '\0' };
-        sprintf(pathBuf, "%s/Shader/cso/%s", dllBasePath, replacementFileName.c_str());
-#ifdef _DEBUG
-        fprintf(logfile, "Attempting to load shader from %s.\n", pathBuf);
-        fflush(logfile);
-#endif
-        struct stat csoStat;
-        int sres = stat(pathBuf, &csoStat);
-#ifdef _DEBUG
-        fprintf(logfile, "File reports size %d\n", csoStat.st_size);
-        fflush(logfile);
-#endif
-        if (sres != ENOENT) {
-#ifdef _DEBUG
-            fprintf(logfile, "Loading shader @ %s\n", pathBuf);
-            fflush(logfile);
-#endif
-            FILE* csoFile = fopen(pathBuf, "rb");
-            char* csoBuf = (char*)malloc(csoStat.st_size);
-            fread(csoBuf, 1, csoStat.st_size, csoFile);
-            fclose(csoFile);
-
-            int* pNewShaderHash = (int*)(csoBuf + 4);
-#ifdef _DEBUG
-            fprintf(logfile, "Loaded shader has hash of %d %d %d %d\n", pNewShaderHash[0], pNewShaderHash[1], pNewShaderHash[2], pNewShaderHash[3]);
-            fflush(logfile);
-#endif
-
-            HRESULT res = originalID3D11DeviceCreateVertexShader(This, csoBuf, csoStat.st_size, pClassLinkage, ppVertexShader);
-
-#ifdef _DEBUG
-            if (FAILED(res)) {
-                fprintf(logfile, "Failed to create Vertex Shader for CSO with hash %d %d %d %d, HRESULT : %x\n", pNewShaderHash[0], pNewShaderHash[1], pNewShaderHash[2], pNewShaderHash[3], res);
-                fflush(logfile);
-            }
-#endif
-
-            free(csoBuf);
-
-            return res;
-        }
-    }
+    return originalID3D11DeviceCreateVertexShader(This, pShaderBytecode, BytecodeLength, pClassLinkage, ppVertexShader);
 }
 
-VTABLE_HOOK(HRESULT, STDMETHODCALLTYPE, ID3D11DeviceContext, PSSetShader, ID3D11PixelShader* pPixelShader, ID3D11ClassInstance* const* ppClassInstances, UINT NumClassInstances) {
-    // check if pPixelShader in shader map
-    HRESULT res = originalID3D11DeviceContextPSSetShader(This, pPixelShader, ppClassInstances, NumClassInstances);
-    if (shaderMap.contains(pPixelShader)) {
-#ifdef _DEBUG
-        fprintf(logfile, "Binding shader that has been loaded externally, attempting to load uniforms\n");
-        fflush(logfile);
-#endif
-
-        ID3D11Buffer* buf = shaderUniformBufferMap[pPixelShader];
-
-        This->PSSetConstantBuffers(8, 1, &(shaderUniformBufferMap[pPixelShader]));
+VTABLE_HOOK(void, STDMETHODCALLTYPE, ID3D11DeviceContext, PSSetShader, ID3D11PixelShader* pPixelShader, ID3D11ClassInstance* const* ppClassInstances, UINT NumClassInstances) {
+    originalID3D11DeviceContextPSSetShader(This, pPixelShader, ppClassInstances, NumClassInstances);
+    if (pPixelShader) {
+        auto it = shaderUniformBufferMap.find(pPixelShader);
+        if (it != shaderUniformBufferMap.end() && it->second) {
+            This->PSSetConstantBuffers(8, 1, &it->second);
+        }
     }
-    return res;
 }
 
 extern "C" void __declspec(dllexport) Init() {
