@@ -1,4 +1,4 @@
-name: Build MMShaderInjector (Debug)
+name: Build MMShaderInjector (Debug Standalone)
 
 on:
   workflow_dispatch:
@@ -18,15 +18,21 @@ jobs:
     - name: Configurar MSBuild
       uses: microsoft/setup-msbuild@v3
 
+    - name: Forçar Runtime Estático (MultiThreadedDebug)
+      shell: pwsh
+      run: |
+        Get-ChildItem -Filter *.vcxproj -Recurse | ForEach-Object {
+          (Get-Content $_.FullName) -replace 'MultiThreadedDebugDLL', 'MultiThreadedDebug' | Set-Content $_.FullName
+        }
+
     - name: Compilar Solution
       run: msbuild MMShaderInjector.sln /p:Configuration=Debug /p:Platform=x64
 
-    - name: Disponibilizar DLL e símbolos para download
+    - name: Disponibilizar DLL para download
       uses: actions/upload-artifact@v4
       with:
         name: MMShaderInjector-Debug
         path: |
           **/Debug/*.dll
           **/x64/Debug/*.dll
-          **/Debug/*.pdb
-          **/x64/Debug/*.pdb
+
